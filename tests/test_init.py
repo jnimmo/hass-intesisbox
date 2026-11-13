@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.intesisbox import DOMAIN
+from custom_components.intesisbox import DOMAIN, SETUP_TIMEOUT
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST, STATE_UNAVAILABLE
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -50,6 +50,11 @@ class FakeController:
     def connect(self) -> None:
         """Already connected."""
 
+    async def async_connect(self, timeout: float = 30) -> bool:
+        """Record the timeout setup asked for and report the handshake result."""
+        self.connect_timeout = timeout
+        return self.is_connected
+
     def stop(self) -> None:
         """Record the shutdown."""
         self.stopped = True
@@ -78,6 +83,17 @@ async def _set_up(hass, fake, **entry_kwargs):
     return entry
 
 
+async def _set_up_failing(hass, fake):
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="192.0.2.10", data={CONF_HOST: "192.0.2.10"}
+    )
+    entry.add_to_hass(hass)
+    with patch("custom_components.intesisbox.IntesisBox", return_value=fake):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
 async def test_entry_stores_the_controller_and_sets_up_the_climate(hass):
     fake = FakeController()
     entry = await _set_up(hass, fake, unique_id=MAC)
@@ -99,6 +115,20 @@ async def test_entry_stores_the_controller_and_sets_up_the_climate(hass):
     assert state.state == "cool"
     assert state.attributes["current_temperature"] == 24.5
     assert er.async_get(hass).async_get("climate.001dc9a2c911").device_id == device.id
+
+
+async def test_an_unreachable_device_retries_setup_instead_of_hanging(hass):
+    """A device that never answers ID makes setup retry, not hang (#79)."""
+    fake = FakeController()
+    fake.is_connected = False
+    entry = await _set_up_failing(hass, fake)
+
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert fake.connect_timeout == SETUP_TIMEOUT
+    # async_connect leaves its reconnect loop running; the retry builds a new
+    # controller, so this one must be shut down.
+    assert fake.stopped is True
+    assert not hass.states.async_entity_ids("climate")
 
 
 async def test_an_entry_without_a_unique_id_gets_the_mac(hass):
