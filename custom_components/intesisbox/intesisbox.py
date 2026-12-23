@@ -130,8 +130,10 @@ class IntesisBox(asyncio.Protocol):
         self._mode_and_setpoint_limits: tuple[
             str | None, float | None, float | None
         ] = (None, None, None)
-        self._limits_requested_mode: str | None = None
-        self._limits_response_timer: asyncio.TimerHandle | None = None
+        # Set when a LIMITS:SETPTEMP reply arrives; awaited by the refresh task.
+        self._limits_reply = asyncio.Event()
+        # True while a refresh is waiting on that reply.
+        self._holding_updates = False
 
     # ------------------------------------------------------------------
     # Task ownership
@@ -163,7 +165,6 @@ class IntesisBox(asyncio.Protocol):
 
     def connection_made(self, transport: asyncio.BaseTransport):
         """Asyncio callback for a successful connection."""
-        self._cancel_limits_refresh()
         _LOGGER.debug("Connected to IntesisBox %s:%s", self._ip, self._port)
         self._transport = transport  # type: ignore[assignment]
         self._buffer = b""
@@ -187,7 +188,6 @@ class IntesisBox(asyncio.Protocol):
 
     def connection_lost(self, exc):
         """Asyncio callback for a lost TCP connection."""
-        self._cancel_limits_refresh()
         if exc:
             _LOGGER.warning("Connection to IntesisBox %s lost: %r", self._ip, exc)
         else:
@@ -334,7 +334,6 @@ class IntesisBox(asyncio.Protocol):
 
     def stop(self):
         """Shut down connectivity with the device and cancel all tasks."""
-        self._cancel_limits_refresh()
         self._stopped = True
         self._connectionStatus = API_DISCONNECTED
         self._connected.clear()
@@ -505,34 +504,42 @@ class IntesisBox(asyncio.Protocol):
                 previous_value,
                 value,
             )
-            # Serialize requests so a reply to an earlier mode cannot publish
-            # a newer mode with that earlier mode's limits.
-            if self._limits_response_timer is None:
-                self._request_setpoint_limits()
+            # One refresh at a time: a running one re-checks the mode when its
+            # reply arrives, and asks again if the mode moved on meanwhile.
+            task = self._tasks.get("limits_refresh")
+            if task is None or task.done():
+                # Hold now, not when the task first runs: this line's own
+                # update goes out before then.
+                self._holding_updates = True
+                self._start_task("limits_refresh", self._refresh_setpoint_limits())
         return True
 
-    def _request_setpoint_limits(self):
-        """Request limits now and hold publication until the reply or timeout."""
-        self._limits_requested_mode = self.mode
-        self._limits_response_timer = asyncio.get_running_loop().call_later(
-            LIMITS_RESPONSE_TIMEOUT, self._limits_response_timed_out
-        )
-        self._write(f"LIMITS:{FUNCTION_SETPOINT}")
+    async def _refresh_setpoint_limits(self) -> None:
+        """Fetch setpoint limits for the current mode, holding updates meanwhile.
 
-    def _cancel_limits_refresh(self):
-        """Cancel a pending reply timeout, including on disconnect or shutdown."""
-        if self._limits_response_timer is not None:
-            self._limits_response_timer.cancel()
-            self._limits_response_timer = None
-        self._limits_requested_mode = None
-
-    def _limits_response_timed_out(self):
-        """Publish the mode with cached limits if the device fails to reply."""
-        self._cancel_limits_refresh()
-        _LOGGER.warning(
-            "No setpoint limits reply; publishing mode %s with cached limits",
-            self.mode,
-        )
+        Runs as an owned task, so a disconnect or stop() cancels it with the
+        pollers and nothing else needs cleaning up.
+        """
+        try:
+            while True:
+                mode = self.mode
+                self._limits_reply.clear()
+                self._write(f"LIMITS:{FUNCTION_SETPOINT}")
+                try:
+                    async with asyncio.timeout(LIMITS_RESPONSE_TIMEOUT):
+                        await self._limits_reply.wait()
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "No setpoint limits reply; publishing mode %s with cached limits",
+                        self.mode,
+                    )
+                    break
+                if self.mode == mode:
+                    break
+                # The mode changed again while this query was in flight, so the
+                # reply belongs to the earlier mode: ask again for this one.
+        finally:
+            self._holding_updates = False
         self._send_update_callback()
 
     def _parse_limits_received(self, args) -> bool:
@@ -554,16 +561,9 @@ class IntesisBox(asyncio.Protocol):
             if minimum > maximum:
                 _LOGGER.warning("Reversed setpoint limits: %r", values)
                 return False
-            if self._limits_response_timer is not None:
-                requested_mode = self._limits_requested_mode
-                self._cancel_limits_refresh()
-                if requested_mode != self.mode and self.mode in MODES:
-                    # The mode changed again while this query was in flight.
-                    # Discard its reply and fetch limits for the current mode.
-                    self._request_setpoint_limits()
-                    return False
             self._setpoint_minimum = minimum
             self._setpoint_maximum = maximum
+            self._limits_reply.set()
         elif function == FUNCTION_FANSP:
             self._fan_speed_list = values
         elif function == FUNCTION_MODE:
@@ -776,8 +776,9 @@ class IntesisBox(asyncio.Protocol):
 
     def _send_update_callback(self):
         """Notify all listeners that state of the thermostat has changed."""
-        if self._limits_response_timer is not None:
-            # Coalesce interleaved status reports with the limits reply.
+        if self._holding_updates and self.is_connected:
+            # Coalesce interleaved status reports with the limits reply. A
+            # disconnect is never held back.
             return
         self._mode_and_setpoint_limits = (
             self.mode,

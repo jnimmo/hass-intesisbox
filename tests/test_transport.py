@@ -194,9 +194,10 @@ async def test_mode_changes_publish_new_limits_together(mode_limits_box):
 async def test_rapid_mode_changes_discard_previous_limits(mode_limits_box):
     """An earlier mode's reply must not be published with a newer mode."""
     box, device, updates = mode_limits_box
-    device.send("CHN,1:MODE,COOL\r\nCHN,1:MODE,DRY\r\n")
+    device.send("CHN,1:MODE,COOL\r\n")
     await _wait_until(lambda: device.commands.count("LIMITS:SETPTEMP") == 1)
-    device.send("LIMITS:SETPTEMP,[180,300]\r\n")
+    # The mode moves on while the COOL query is still unanswered.
+    device.send("CHN,1:MODE,DRY\r\nLIMITS:SETPTEMP,[180,300]\r\n")
     await _wait_until(lambda: device.commands.count("LIMITS:SETPTEMP") == 2)
     assert updates == []
     assert box.mode_and_setpoint_limits == ("HEAT", 10.0, 30.0)
