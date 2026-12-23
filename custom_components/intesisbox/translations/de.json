@@ -1,0 +1,20 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "Das Gerät ist bereits eingerichtet"
+    },
+    "error": {
+      "cannot_connect": "Verbindung fehlgeschlagen",
+      "unknown": "Unerwarteter Fehler"
+    },
+    "step": {
+      "user": {
+        "data": {
+          "host": "Host"
+        },
+        "title": "IntesisBox",
+        "description": "Integration für Intesis Home Automation Interfaces, die das WMP-Protokoll im lokalen Netzwerk unterstützen"
+      }
+    }
+  }
+}
