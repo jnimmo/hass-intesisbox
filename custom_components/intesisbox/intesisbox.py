@@ -40,6 +40,10 @@ NULL_VALUES = ["-32768", "32768"]
 # the device sends is a LIMITS list, well under a hundred bytes.
 MAX_LINE_LENGTH = 1024
 
+# The query is sent immediately. Bound the reply wait so a silent device
+# cannot hold back Home Assistant updates indefinitely.
+LIMITS_RESPONSE_TIMEOUT = 0.5
+
 # The WMP spec says the device closes the TCP connection after 1 minute
 # without traffic, and recommends a keepalive every 30-60 s.
 KEEPALIVE_INTERVAL = 45
@@ -121,6 +125,15 @@ class IntesisBox(asyncio.Protocol):
         self._horizontal_vane_list: list[str] = []
         self._setpoint_minimum: float | None = None
         self._setpoint_maximum: float | None = None
+        # HA can poll between a mode report and its limits reply. Keep the
+        # last published values together until the new limits are available.
+        self._mode_and_setpoint_limits: tuple[
+            str | None, float | None, float | None
+        ] = (None, None, None)
+        # Set when a LIMITS:SETPTEMP reply arrives; awaited by the refresh task.
+        self._limits_reply = asyncio.Event()
+        # True while a refresh is waiting on that reply.
+        self._holding_updates = False
 
     # ------------------------------------------------------------------
     # Task ownership
@@ -472,10 +485,62 @@ class IntesisBox(asyncio.Protocol):
         function, value = parts[0].strip(), parts[1].strip()
         if value in NULL_VALUES:
             value = None
+        previous_value = self._device.get(function)
         self._device[function] = value
 
         _LOGGER.debug(f"Updated state: {self._device!r}")
+
+        # Limits can depend on the mode, and devices do not always push them.
+        # The first mode report is covered by query_initial_state().
+        if (
+            function == FUNCTION_MODE
+            and previous_value is not None
+            and value in MODES
+            and value != previous_value
+            and self.is_connected
+        ):
+            _LOGGER.debug(
+                "Mode changed from %s to %s, refreshing setpoint limits",
+                previous_value,
+                value,
+            )
+            # One refresh at a time: a running one re-checks the mode when its
+            # reply arrives, and asks again if the mode moved on meanwhile.
+            task = self._tasks.get("limits_refresh")
+            if task is None or task.done():
+                # Hold now, not when the task first runs: this line's own
+                # update goes out before then.
+                self._holding_updates = True
+                self._start_task("limits_refresh", self._refresh_setpoint_limits())
         return True
+
+    async def _refresh_setpoint_limits(self) -> None:
+        """Fetch setpoint limits for the current mode, holding updates meanwhile.
+
+        Runs as an owned task, so a disconnect or stop() cancels it with the
+        pollers and nothing else needs cleaning up.
+        """
+        try:
+            while True:
+                mode = self.mode
+                self._limits_reply.clear()
+                self._write(f"LIMITS:{FUNCTION_SETPOINT}")
+                try:
+                    async with asyncio.timeout(LIMITS_RESPONSE_TIMEOUT):
+                        await self._limits_reply.wait()
+                except TimeoutError:
+                    _LOGGER.warning(
+                        "No setpoint limits reply; publishing mode %s with cached limits",
+                        self.mode,
+                    )
+                    break
+                if self.mode == mode:
+                    break
+                # The mode changed again while this query was in flight, so the
+                # reply belongs to the earlier mode: ask again for this one.
+        finally:
+            self._holding_updates = False
+        self._send_update_callback()
 
     def _parse_limits_received(self, args) -> bool:
         """Parse a LIMITS reply. Returns True if a known limit was updated."""
@@ -489,11 +554,16 @@ class IntesisBox(asyncio.Protocol):
 
         if function == FUNCTION_SETPOINT and len(values) == 2:
             try:
-                self._setpoint_minimum = int(values[0]) / 10
-                self._setpoint_maximum = int(values[1]) / 10
+                minimum, maximum = (int(value) / 10 for value in values)
             except ValueError:
                 _LOGGER.warning("Non-numeric setpoint limits: %r", values)
                 return False
+            if minimum > maximum:
+                _LOGGER.warning("Reversed setpoint limits: %r", values)
+                return False
+            self._setpoint_minimum = minimum
+            self._setpoint_maximum = maximum
+            self._limits_reply.set()
         elif function == FUNCTION_FANSP:
             self._fan_speed_list = values
         elif function == FUNCTION_MODE:
@@ -650,6 +720,13 @@ class IntesisBox(asyncio.Protocol):
         return self._setpoint_maximum
 
     @property
+    def mode_and_setpoint_limits(
+        self,
+    ) -> tuple[str | None, float | None, float | None]:
+        """Published mode and limits, held together while a refresh is pending."""
+        return self._mode_and_setpoint_limits
+
+    @property
     def min_setpoint(self) -> float | None:
         """Minimum allowed target temperature."""
         return self._setpoint_minimum
@@ -699,6 +776,15 @@ class IntesisBox(asyncio.Protocol):
 
     def _send_update_callback(self):
         """Notify all listeners that state of the thermostat has changed."""
+        if self._holding_updates and self.is_connected:
+            # Coalesce interleaved status reports with the limits reply. A
+            # disconnect is never held back.
+            return
+        self._mode_and_setpoint_limits = (
+            self.mode,
+            self._setpoint_minimum,
+            self._setpoint_maximum,
+        )
         if not self._updateCallbacks:
             _LOGGER.debug("Update callback has not been set by client.")
 

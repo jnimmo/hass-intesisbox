@@ -47,6 +47,11 @@ class FakeController:
         self.stopped = False
         self._update_callbacks: list = []
 
+    @property
+    def mode_and_setpoint_limits(self) -> tuple[str | None, float | None, float | None]:
+        """Published mode and limits, as the climate entity reads them."""
+        return (self.mode, self.min_setpoint, self.max_setpoint)
+
     def connect(self) -> None:
         """Already connected."""
 
